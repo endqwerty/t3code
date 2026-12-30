@@ -13,9 +13,10 @@ import {
   type WorkflowRunNode,
   withWorkflowRun,
 } from "@t3tools/client-runtime/workflows";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { WorkflowQuestion } from "@t3tools/contracts/workflow";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import * as Option from "effect/Option";
 import { T, Var, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
@@ -27,17 +28,33 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { cn } from "../../lib/cn";
+import { resolveMarkdownMediaPreview } from "../../lib/markdownMedia";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import {
+  SelectableMarkdownText,
+  type MarkdownImageRenderer,
+} from "../../native/SelectableMarkdownText";
+import { useMarkdownImageSource } from "../../native/useMarkdownImageSource";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { resolveThreadLink } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { useEnvironmentSessionId } from "../../state/session";
+import { environmentSession, useEnvironmentSessionId } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
+import {
+  ThreadMarkdownImage,
+  ThreadMarkdownImageUnavailable,
+  ThreadMarkdownImageView,
+} from "../threads/ThreadMarkdownImage";
+import { useOpenThreadLink } from "../threads/useOpenThreadLink";
+import { resolveQuestionCardImage, resolveQuestionCardLink } from "./questionCardContent";
 import {
   Card,
   Facts,
-  plain,
   reportFailure,
   useWorkflowThreadOpener,
   workflowRunFeedOf,
@@ -69,6 +86,10 @@ function QuestionCard(props: {
   const { question, reason, onReason: setReason } = props;
   const view = readWorkflowQuestion(question);
   const gt = useGT();
+  const navigation = useNavigation();
+  const openThreadLink = useOpenThreadLink(props.environmentId);
+  const markdownStyles = useMarkdownPreviewStyles();
+  const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const answer = useAtomCommand(serverEnvironment.answerWorkflowQuestion, {
     label: "workflow answer",
@@ -95,6 +116,78 @@ function QuestionCard(props: {
     reportFailure(gt`Could not send the answer`, result);
   };
   const thread = question.thread;
+  const threadId = thread ? ThreadId.make(thread.threadId) : undefined;
+  const resolveImageSource = useMarkdownImageSource({
+    environmentId: props.environmentId,
+    threadId: threadId ?? null,
+    workspaceRoot: null,
+  });
+  const openCardLink = (href: string) => {
+    const connection = appAtomRegistry.get(
+      environmentSession.preparedConnectionValueAtom(props.environmentId),
+    );
+    const target = resolveQuestionCardLink(href, {
+      environmentId: props.environmentId,
+      appOrigins: Option.isSome(connection) ? [connection.value.httpBaseUrl] : [],
+      resolveThread: (link) =>
+        resolveThreadLink((atom) => appAtomRegistry.get(atom), link, props.environmentId),
+    });
+    if (target === null) return;
+    if (target._tag === "thread") {
+      openThreadLink(target.thread);
+      return;
+    }
+    if (target._tag === "workflowRun") {
+      navigation.navigate("WorkflowRun", target.params);
+      return;
+    }
+    void tryOpenExternalUrl(target.href, "markdown-link");
+  };
+  const onImagePress = (href: string) => {
+    const preview = resolveMarkdownMediaPreview(href, {
+      environmentId: props.environmentId,
+      threadId,
+      workspaceRoot: null,
+      imageEmbed: true,
+    });
+    if (preview && preview.kind === "image") {
+      setExpandedFile(preview.source);
+      return;
+    }
+    openCardLink(href);
+  };
+  const renderImage: MarkdownImageRenderer = (image) => {
+    const target = resolveQuestionCardImage(image.href, {
+      environmentId: props.environmentId,
+      threadId,
+    });
+    if (target._tag === "direct") {
+      return (
+        <ThreadMarkdownImageView
+          uri={target.uri}
+          sourceKey={target.sourceKey}
+          unavailable={false}
+          alt={image.alt}
+          format={target.format}
+          actionsSource={target.actionsSource}
+          onPressPreview={setExpandedFile}
+        />
+      );
+    }
+    if (target._tag === "environment") {
+      return (
+        <ThreadMarkdownImage
+          environmentId={props.environmentId}
+          resource={target.resource}
+          alt={image.alt}
+          srcFragment={target.srcFragment}
+          actionsSource={target.actionsSource}
+          onPressPreview={setExpandedFile}
+        />
+      );
+    }
+    return <ThreadMarkdownImageUnavailable alt={image.alt} />;
+  };
   return (
     <Card tone="input">
       {props.inline === true ? null : (
@@ -109,14 +202,21 @@ function QuestionCard(props: {
       )}
       <Text className="font-t3-medium text-base text-foreground">{view.title}</Text>
       {view.body === null ? null : (
-        <Text className="text-sm text-foreground-secondary">{plain(view.body)}</Text>
+        <SelectableMarkdownText
+          markdown={view.body}
+          onLinkPress={openCardLink}
+          renderImage={renderImage}
+          resolveImageSource={resolveImageSource}
+          onImagePress={onImagePress}
+          textStyle={markdownStyles.nativeTextStyle}
+        />
       )}
       {view.links.map((link) => (
         <Button
           key={`${link.label}:${link.url}`}
           tone="text"
           label={link.label}
-          onPress={() => void tryOpenExternalUrl(link.url)}
+          onPress={() => openCardLink(link.url)}
         />
       ))}
       <View className="gap-2 pt-1">
@@ -167,6 +267,7 @@ function QuestionCard(props: {
           <T>This connection can read runs but not answer them.</T>
         </Text>
       )}
+      <FilePreviewModal source={expandedFile} onRequestClose={() => setExpandedFile(null)} />
     </Card>
   );
 }
